@@ -70,7 +70,11 @@ dependencies = [
 [project.optional-dependencies]
 # To install the WebUI support, use `uv sync --extra webui` (or `--all-extras`).
 webui = [
+  "beautifulsoup4>=4.15.0",
+  "ebooklib>=0.21",
   "gradio==5.45.0",
+  "lxml>=6.2.1",
+  "pypdf>=7.2.0",
 ]
 # To install the DeepSpeed support, use `uv sync --extra deepspeed` (or `--all-extras`).
 deepspeed = [

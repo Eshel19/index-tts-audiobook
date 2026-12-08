@@ -198,6 +198,22 @@ uv run webui.py -h
 > environment. Do *not* manually activate any environment before running `uv`
 > commands, as that can cause dependency conflicts.
 
+### 📚 Audiobooks (batch processing)
+
+The **Batch Processing** tab turns whole books into audiobooks:
+
+- Queue several `.txt`, `.pdf` or `.epub` files. Tables of contents are skipped.
+- Rendering runs on the server, so closing or crashing the page doesn't stop it.
+  Pause, stop and resume at any point, even after restarting the server.
+- Finished books are exported as M4B with chapter markers, cover and chapter
+  illustrations, or as one MP3 per chapter (needs `ffmpeg` on your PATH).
+- Optional parallel workers, if your GPU has the VRAM for a second model copy.
+
+Set the voice and generation settings at the top of the page first. Output goes
+to `outputs/`, exported audiobooks to `outputs/audiobooks/`.
+
+Please only clone voices you have permission to use.
+
 ### 🚀 Serving with vLLM
 
 For production deployment, see the [vLLM recipe for IndexTTS](https://recipes.vllm.ai/IndexTeam/IndexTTS-2.5).

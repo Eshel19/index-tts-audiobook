@@ -36,3 +36,12 @@ desktop.ini
 
 .claude
 .memsearch
+
+# Personal audio and books: never commit.
+/voices/
+/books/
+*.m4a
+*.m4b
+*.mp3
+*.epub
+*.pdf
