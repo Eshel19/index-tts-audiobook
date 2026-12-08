@@ -2304,19 +2304,19 @@ def _process_job(job_id, prompt, emo_control_method, emo_ref_path, emo_weight,
                    if it["status"] not in ("done", "failed"))
 
     def eta_text(current_item=None):
-        if not seg_durations:
-            return "Estimating time remaining..."
-        avg = sum(seg_durations) / len(seg_durations)
-        parts = []
-        if current_item is not None:
-            remaining_in_file = current_item["segments_total"] - current_item["segments_done"]
-            parts.append(f"This file: {format_duration(remaining_in_file * avg)}")
-        parts.append(f"Total batch: {format_duration(remaining_segments() * avg)}")
-        parts.append(f"elapsed {format_duration(time.time() - batch_start_time)}")
-        return " | ".join(parts)
+        """What batch_status_text needs to show a live countdown."""
+        avg = sum(seg_durations) / len(seg_durations) if seg_durations else None
+        left = remaining_segments()
+        in_file = current_item["segments_total"] - current_item["segments_done"] if current_item else None
+        return {"at": time.time(), "started": batch_start_time, "left": left,
+                "file": avg * in_file if avg and in_file is not None else None,
+                "total": avg * left if avg else None}
 
     def table():
-        return [[it["index"] + 1, it["original_name"], it["status"],
+        current = next((it for it in items if it["status"] not in ("done", "failed")), None)
+        return [[it["index"] + 1, it["original_name"],
+                 f"{it['segments_done']}/{it['segments_total']} segments" if it is current else
+                 "waiting" if it["status"] not in ("done", "failed") else it["status"],
                  it.get("error") or it["output_path"]] for it in items]
 
     def emit(status_line=None, current_item=None):
@@ -2518,7 +2518,7 @@ def launch_batch(make_updates, first_line):
             BATCH_RUN["thread"] = threading.Thread(target=_run_batch, args=(make_updates,), daemon=True, name="batch")
             BATCH_RUN["thread"].start()
     if not busy:
-        return
+        return True
     if BATCH_CONTROL["stop_requested"]:
         msg = "The current batch is still stopping. Wait for its current segment to finish, then try again."
     elif BATCH_CONTROL["pause_requested"]:
@@ -2527,15 +2527,81 @@ def launch_batch(make_updates, first_line):
         msg = "A batch is already running, so nothing new was started. Stop it first to start another."
     log_batch(f">> {msg}")
     gr.Warning(i18n(msg))
+    return False
+
+
+def batch_status_text(eta, alive):
+    if isinstance(eta, str):
+        return eta
+    now = time.time()
+    if not alive:
+        return (f"Stopped, {eta['left']} segments left" if eta["left"] else "Finished") +             f" | took {format_duration(eta['at'] - eta['started'])}"
+    paused = BATCH_CONTROL["pause_requested"]
+    state = "Stopping" if BATCH_CONTROL["stop_requested"] else "Paused" if paused else "Running"
+    since = 0 if paused else now - eta["at"]  # count down between finished segments
+    parts = [state]
+    if eta["total"] is None:
+        parts.append("Estimating time remaining...")
+    else:
+        if eta["file"] is not None:
+            parts.append(f"This file: {format_duration(max(0, eta['file'] - since))}")
+        parts.append(f"Total batch: {format_duration(max(0, eta['total'] - since))}")
+    parts.append(f"elapsed {format_duration(now - eta['started'])}")
+    return " | ".join(parts)
 
 
 def poll_batch(seen):
-    """Timer tick: the running (or last) batch's status, if this page hasn't got it yet."""
+    """Timer tick: live status, plus whatever of the running (or last) batch
+    this page hasn't shown yet."""
     with _BATCH_LOCK:
-        update, version = BATCH_RUN["update"], BATCH_RUN["version"]
-    if update is None or version == seen:
+        update, version, thread = BATCH_RUN["update"], BATCH_RUN["version"], BATCH_RUN["thread"]
+    if update is None:
         return [gr.skip()] * 5
-    return [*update, version]
+    alive = thread is not None and thread.is_alive()
+    key = f"{version} {alive}"
+    status = batch_status_text(update[2], alive)
+    if key == seen:
+        return [gr.skip(), gr.skip(), status if alive else gr.skip(), gr.skip(), gr.skip()]
+    return [update[0], update[1], status, update[3], key]
+
+
+# The voice and settings of the last started batch, so a refreshed page (or a
+# restarted server) has them filled in again. Stays on this computer.
+BATCH_SETTINGS_DIR = os.path.join("outputs", "last_batch_settings")
+
+
+def save_batch_settings(values):
+    """values: the batch inputs after the first one, in order; [1] and [2] are audio files."""
+    try:
+        os.makedirs(BATCH_SETTINGS_DIR, exist_ok=True)
+        values = list(values)
+        for i, name in ((1, "voice"), (2, "emotion")):
+            if values[i]:
+                dst = os.path.join(BATCH_SETTINGS_DIR, name, os.path.basename(values[i]))
+                if not (os.path.exists(dst) and os.path.samefile(dst, values[i])):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copyfile(values[i], dst)
+                values[i] = dst
+        values[0] = int(getattr(values[0], "value", values[0]))
+        with open(os.path.join(BATCH_SETTINGS_DIR, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(values, f, ensure_ascii=False)
+    except Exception as e:  # a convenience; must never stop a batch
+        print(f">> could not remember the batch settings: {e!r}")
+
+
+def load_batch_settings(count):
+    try:
+        with open(os.path.join(BATCH_SETTINGS_DIR, "settings.json"), encoding="utf-8") as f:
+            values = json.load(f)
+        if len(values) != count:
+            return [gr.skip()] * count
+        for i in (1, 2):
+            values[i] = gr.update(value=values[i]) if values[i] and os.path.exists(values[i]) else gr.skip()
+        choices = EMO_CHOICES_OFFICIAL if values[0] < len(EMO_CHOICES_OFFICIAL) else EMO_CHOICES_EXPERIMENTAL
+        values[0] = gr.update(choices=choices, value=choices[values[0]])
+        return values
+    except Exception:
+        return [gr.skip()] * count
 
 
 def gen_batch(files, emo_control_method, prompt, emo_ref_path, emo_weight,
@@ -2557,7 +2623,11 @@ def gen_batch(files, emo_control_method, prompt, emo_ref_path, emo_weight,
                                 emo_text, emo_random, max_text_tokens_per_segment, advanced_args, None,
                                 version_args=_version_args(lang_choice, duration_factor))
 
-    launch_batch(updates, f"Preparing {len(files)} file(s)...")
+    if launch_batch(updates, f"Preparing {len(files)} file(s)..."):
+        save_batch_settings([emo_control_method, prompt, emo_ref_path, emo_weight,
+                             vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
+                             emo_text, emo_random, max_text_tokens_per_segment,
+                             lang_choice, duration_factor, *advanced_args])
 
 
 def gen_batch_resume(job_choice, emo_control_method, prompt, emo_ref_path, emo_weight,
@@ -2579,7 +2649,11 @@ def gen_batch_resume(job_choice, emo_control_method, prompt, emo_ref_path, emo_w
                                 emo_text, emo_random, max_text_tokens_per_segment, advanced_args, None,
                                 version_args=_version_args(lang_choice, duration_factor))
 
-    launch_batch(updates, f"Resuming {job_id}...")
+    if launch_batch(updates, f"Resuming {job_id}..."):
+        save_batch_settings([emo_control_method, prompt, emo_ref_path, emo_weight,
+                             vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
+                             emo_text, emo_random, max_text_tokens_per_segment,
+                             lang_choice, duration_factor, *advanced_args])
 
 
 def on_batch_pause_click():
@@ -3361,7 +3435,7 @@ with gr.Blocks(
         outputs=[],  # starts it in the background; batch_timer shows the progress
     ).then(refresh_job_choices, inputs=[], outputs=[batch_job_picker])
 
-    batch_seen = gr.State(-1)  # last status this page has shown
+    batch_seen = gr.State("")  # last status this page has shown
     batch_timer = gr.Timer(2)
     batch_timer.tick(poll_batch, inputs=[batch_seen],
                      outputs=[batch_audio_preview, batch_log, batch_eta, batch_results_table, batch_seen],
@@ -3370,6 +3444,12 @@ with gr.Blocks(
     # a freshly opened page shows the server's real settings, not the defaults
     demo.load(lambda: (BATCH_CONTROL["auto_export"], BATCH_CONTROL["parallel_workers"], refresh_job_choices()),
               inputs=[], outputs=[batch_auto_export, batch_parallel, batch_job_picker])
+
+    _batch_settings = [emo_control_method, prompt_audio, emo_upload, emo_weight,
+                       vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
+                       emo_text, emo_random, max_text_tokens_per_segment,
+                       lang_dropdown, duration_factor, *advanced_params]
+    demo.load(lambda: load_batch_settings(len(_batch_settings)), inputs=[], outputs=_batch_settings)
 
     batch_pause_button.click(on_batch_pause_click, inputs=[], outputs=[])
     batch_resume_button.click(on_batch_resume_click, inputs=[], outputs=[])
